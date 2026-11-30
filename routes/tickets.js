@@ -16,7 +16,7 @@ const TARGET_SHEET = 'Target';
 const HISTORY_SHEET = 'Revised_History';
 const FOLDER_ID = '0ALRcS1YOamZmUk9PVA';
 const LAST_COL = 'AZ';
-const MAX_ROW = 20000;
+// Row limit nahi hai: ranges open-ended hain (sheet me jitni rows hain sab padhi jati hain)
 
 const CACHE_KEYS = {
   TICKETS_RAW: 'raw_tickets_rows',
@@ -100,6 +100,38 @@ function parseSheetDate(val) {
   }
   const dFallback = new Date(str);
   return isNaN(dFallback.getTime()) ? null : dFallback;
+}
+
+// Sheet me row khatam ho gayi ho to saaf alert do (Google ka "exceeds grid limits" error nahi)
+const ROWS_FULL_MESSAGE = `Sheet me Rows khatam ho gayi hain. Kripya "${TICKET_SHEET}" sheet me nayi rows add karein, phir dobara ticket raise karein.`;
+let ticketSheetId = null;
+async function ensureRowExists(rowNumber) {
+  const meta = await sheets.spreadsheets.get({
+    spreadsheetId,
+    fields: 'sheets.properties(sheetId,title,gridProperties.rowCount)',
+  });
+  const sheet = (meta.data.sheets || []).find((s) => s.properties.title === TICKET_SHEET);
+  if (!sheet) throw new Error(`Sheet "${TICKET_SHEET}" not found`);
+  ticketSheetId = sheet.properties.sheetId;
+  return rowNumber <= sheet.properties.gridProperties.rowCount;
+}
+
+// Upar wali row ke formulas nayi (khali) row mein copy karo
+async function copyFormulasFromRowAbove(rowNumber, colCount) {
+  if (ticketSheetId === null || rowNumber <= 7) return;
+  const cols = { startColumnIndex: 0, endColumnIndex: colCount };
+  await sheets.spreadsheets.batchUpdate({
+    spreadsheetId,
+    requestBody: {
+      requests: [{
+        copyPaste: {
+          source: { sheetId: ticketSheetId, startRowIndex: rowNumber - 2, endRowIndex: rowNumber - 1, ...cols },
+          destination: { sheetId: ticketSheetId, startRowIndex: rowNumber - 1, endRowIndex: rowNumber, ...cols },
+          pasteType: 'PASTE_FORMULA',
+        },
+      }],
+    },
+  });
 }
 
 async function getHeaderMap() {
@@ -295,7 +327,7 @@ router.get('/', async (req, res) => {
     } else {
       const response = await sheets.spreadsheets.values.get({
         spreadsheetId,
-        range: `${TICKET_SHEET}!A6:${LAST_COL}${MAX_ROW}`,
+        range: `${TICKET_SHEET}!A6:${LAST_COL}`,
         valueRenderOption: 'FORMATTED_VALUE',
       });
       rows = response.data.values || [];
@@ -476,7 +508,7 @@ router.post('/create', async (req, res) => {
 
       const idRes = await sheets.spreadsheets.values.get({
         spreadsheetId,
-        range: `${TICKET_SHEET}!${idL}7:${idL}${MAX_ROW}`
+        range: `${TICKET_SHEET}!${idL}7:${idL}`
       });
       const idVals = idRes.data.values || [];
 
@@ -498,6 +530,13 @@ router.post('/create', async (req, res) => {
       }
       const targetRow = 7 + lastFilledIdx + 1;
 
+      // Rows khatam? To file upload se pehle hi alert bhej do
+      if (!(await ensureRowExists(targetRow))) {
+        console.warn(`⚠️ ${TICKET_SHEET} full: row ${targetRow} does not exist`);
+        recentSubmits.delete(key);
+        return res.status(507).json({ success: false, code: 'SHEET_ROWS_FULL', message: ROWS_FULL_MESSAGE });
+      }
+
       const now = nowIST();
       const ticketId = `Help_${pad(now.getMonth() + 1)}/${String(now.getFullYear()).slice(-2)}_${String(maxNum + 1).padStart(3, '0')}`;
 
@@ -508,12 +547,21 @@ router.post('/create', async (req, res) => {
         if (u) urls.push(u);
       }
 
-      const fRes = await sheets.spreadsheets.values.get({
-        spreadsheetId,
-        range: `${TICKET_SHEET}!A${targetRow}:${LAST_COL}${targetRow}`,
-        valueRenderOption: 'FORMULA'
-      });
-      const existing = (fRes.data.values && fRes.data.values[0]) || [];
+      const readTargetRow = async () => {
+        const fRes = await sheets.spreadsheets.values.get({
+          spreadsheetId,
+          range: `${TICKET_SHEET}!A${targetRow}:${colLetter(colCount - 1)}${targetRow}`,
+          valueRenderOption: 'FORMULA'
+        });
+        return (fRes.data.values && fRes.data.values[0]) || [];
+      };
+      let existing = await readTargetRow();
+      const hasFormula = existing.some((v) => typeof v === 'string' && v.startsWith('='));
+      if (!hasFormula) {
+        // Nayi row hai, formulas nahi hain, to upar wali row se le aao (values neeche clear ho jayengi)
+        await copyFormulasFromRowAbove(targetRow, colCount);
+        existing = await readTargetRow();
+      }
       const total = Math.max(colCount, existing.length);
       const rowData = new Array(total).fill('');
 
@@ -557,7 +605,7 @@ router.post('/create', async (req, res) => {
   }
 });
 
-// ✅ FIXED: async + await withLock + MAX_ROW
+// ✅ FIXED: async + await withLock
 router.post('/action', async (req, res) => {
   const body = req.body || {};
   const actionType = body.actionType || body.action || '';
@@ -573,10 +621,10 @@ router.post('/action', async (req, res) => {
       const idCol = H['Help_Ticket_No'] !== undefined ? H['Help_Ticket_No'] : H['Help Ticket No'];
       const idL = colLetter(idCol);
 
-      // ✅ FIX: 5000 → MAX_ROW
+      // Row limit nahi: poora column padhte hain
       const idRes = await sheets.spreadsheets.values.get({
         spreadsheetId,
-        range: `${TICKET_SHEET}!${idL}7:${idL}${MAX_ROW}`
+        range: `${TICKET_SHEET}!${idL}7:${idL}`
       });
       const ids = (idRes.data.values || []).map((r) => String((r && r[0]) || '').trim());
       const rowIdx = ids.indexOf(String(payload.ticketId).trim());
