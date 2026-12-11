@@ -4,6 +4,7 @@
 const express = require('express');
 const router = express.Router();
 const { Readable } = require('stream');
+const zlib = require('zlib');
 const { sheets, spreadsheetId, drive } = require('../config/googleSheet');
 const NodeCache = require('node-cache');
 
@@ -214,9 +215,19 @@ async function saveFile(fileInput, defaultName) {
     let fileMime = (typeof fileInput === 'object' && (fileInput.mimeType || fileInput.type)) ? (fileInput.mimeType || fileInput.type) : 'image/jpeg';
 
     const cleanBase64 = String(rawData).replace(/^data:[^;]+;base64,/, '');
-    const buffer = Buffer.from(cleanBase64, 'base64');
+    let buffer = Buffer.from(cleanBase64, 'base64');
 
-    if (buffer.length < 50) return ''; // Khali ya choti file ko rokne ke liye
+    // App ne file ko gzip se chhota karke bheja ho to wapas original bana do
+    if (typeof fileInput === 'object' && fileInput.encoding === 'gzip') {
+      buffer = zlib.gunzipSync(buffer);
+    }
+
+    if (buffer.length < 50) return '';
+
+    // AutoCAD files ka sahi type
+    const lowerName = String(fileName).toLowerCase();
+    if (lowerName.endsWith('.dwg')) fileMime = 'application/acad';
+    else if (lowerName.endsWith('.dxf')) fileMime = 'application/dxf'; // Khali ya choti file ko rokne ke liye
 
     // Magic Bytes Check (Taki Drive pe PDF/PNG asli format me khule)
     if (buffer[0] === 0xff && buffer[1] === 0xd8) fileMime = 'image/jpeg';
